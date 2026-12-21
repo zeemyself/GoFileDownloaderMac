@@ -269,11 +269,11 @@ struct ContentsParsingTests {
 
         #expect(files.count == 4)
         #expect(files[0].id == "a-id")
-        #expect(files[0].relativePath == "Root/dup.jpg")
+        #expect(files[0].relativePath == "root_root/dup.jpg")
         #expect(files[1].id == "z-id")
-        #expect(files[1].relativePath == "Root/dup (1).jpg")
-        #expect(files[2].relativePath == "Root/Photos/a.jpg")
-        #expect(files[3].relativePath == "Root/photos (1)/a.jpg")
+        #expect(files[1].relativePath == "root_root/dup (1).jpg")
+        #expect(files[2].relativePath == "root_root/Photos/a.jpg")
+        #expect(files[3].relativePath == "root_root/photos (1)/a.jpg")
 
         // API status mappings
         mock.update { request in
@@ -398,5 +398,70 @@ struct ContentsParsingTests {
         let renamed = try await api.resolveFiles(contentID: "stg", plainPassword: nil, accountToken: "tok")
         #expect(renamed.count == 1)
         #expect(renamed[0].relativeDirectory.first == "\(GoFileConfig.partialStagingDirectoryName) (1)")
+    }
+
+    @Test("Qualifies top-level root album folders (case-insensitive) with content ID while preserving nested subfolders")
+    func qualifiesRootAlbumFolderWithContentID() async throws {
+        let albumOne = """
+        {
+          "status": "ok",
+          "data": {
+            "id": "uuid-1111",
+            "type": "folder",
+            "name": "root",
+            "children": {
+              "f1": { "id": "f1", "type": "file", "name": "a.txt", "link": "https://example.com/a", "createTime": 1 },
+              "sub1": { "id": "sub1", "type": "folder", "name": "root", "createTime": 2 }
+            }
+          }
+        }
+        """
+        let nestedRoot = """
+        {
+          "status": "ok",
+          "data": {
+            "id": "sub1",
+            "type": "folder",
+            "name": "root",
+            "children": {
+              "f2": { "id": "f2", "type": "file", "name": "nested.txt", "link": "https://example.com/nested", "createTime": 1 }
+            }
+          }
+        }
+        """
+        let albumTwo = """
+        {
+          "status": "ok",
+          "data": {
+            "id": "uuid-2222",
+            "type": "folder",
+            "name": "ROOT",
+            "children": {
+              "f3": { "id": "f3", "type": "file", "name": "b.txt", "link": "https://example.com/b", "createTime": 1 }
+            }
+          }
+        }
+        """
+
+        let mock = MockSessionScope { request in
+            let path = request.url?.path ?? ""
+            let json: String
+            if path.hasSuffix("/idOne") {
+                json = albumOne
+            } else if path.hasSuffix("/sub1") {
+                json = nestedRoot
+            } else {
+                json = albumTwo
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+        }
+        defer { mock.invalidate() }
+
+        let api = GoFileAPI(session: mock.session)
+        let filesOne = try await api.resolveFiles(contentID: "idOne", plainPassword: nil, accountToken: "tok")
+        #expect(filesOne.map(\.relativePath) == ["root_idOne/a.txt", "root_idOne/root/nested.txt"])
+
+        let filesTwo = try await api.resolveFiles(contentID: "idTwo", plainPassword: nil, accountToken: "tok")
+        #expect(filesTwo.map(\.relativePath) == ["root_idTwo/b.txt"])
     }
 }

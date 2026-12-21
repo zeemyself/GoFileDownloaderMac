@@ -207,6 +207,19 @@ public actor GoFileAPI {
         return cleaned
     }
 
+    /// Returns the sanitized top-level folder name for an album, qualifying GoFile's default
+    /// `"root"` name (case-insensitively) with the content ID so distinct albums do not save
+    /// into the same folder.
+    public static func rootFolderName(name: String?, contentID: String) -> String {
+        let rawName: String
+        if let name, FilenameResolver.caseFoldKey(name) == "root" {
+            rawName = "root_\(contentID)"
+        } else {
+            rawName = name ?? contentID
+        }
+        return sanitizePathComponent(rawName)
+    }
+
     /// Builds HTTP request headers for GoFile API calls or direct file downloads.
     public static func headers(
         accountToken: String,
@@ -451,7 +464,7 @@ public actor GoFileAPI {
                 let foldedParentDir = currentPath.map(FilenameResolver.caseFoldKey)
                 var reserved = reservedNamesByDir[foldedParentDir, default: Set<String>()]
                 folderName = FilenameResolver.resolveUniqueFilename(
-                    Self.sanitizePathComponent(node.name ?? identifier),
+                    Self.rootFolderName(name: node.name, contentID: identifier),
                     usedNames: &reserved
                 )
                 reservedNamesByDir[foldedParentDir] = reserved

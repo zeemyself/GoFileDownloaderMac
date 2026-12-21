@@ -120,6 +120,23 @@ struct GoFileAPITests {
         #expect(sanitized.hasSuffix(".mp4"))
     }
 
+    @Test("rootFolderName qualifies case-insensitive root names with content ID and bounds length")
+    func rootFolderNameQualification() {
+        #expect(GoFileAPI.rootFolderName(name: "root", contentID: "clgeTz") == "root_clgeTz")
+        #expect(GoFileAPI.rootFolderName(name: "Root", contentID: "clgeTz") == "root_clgeTz")
+        #expect(GoFileAPI.rootFolderName(name: "ROOT", contentID: "clgeTz") == "root_clgeTz")
+        #expect(GoFileAPI.rootFolderName(name: "rOoT", contentID: "clgeTz") == "root_clgeTz")
+        #expect(GoFileAPI.rootFolderName(name: "MyAlbum", contentID: "clgeTz") == "MyAlbum")
+        #expect(GoFileAPI.rootFolderName(name: "root_custom", contentID: "clgeTz") == "root_custom")
+        #expect(GoFileAPI.rootFolderName(name: "root ", contentID: "clgeTz") == "root ")
+        #expect(GoFileAPI.rootFolderName(name: nil, contentID: "clgeTz") == "clgeTz")
+
+        let overlongID = String(repeating: "a", count: 250)
+        let bounded = GoFileAPI.rootFolderName(name: "root", contentID: overlongID)
+        #expect(bounded.hasPrefix("root_"))
+        #expect(bounded.utf8.count == GoFileConfig.maxPathComponentUTF8Bytes)
+    }
+
     @Test("Adaptive chunk size scales across file size thresholds")
     func chunkThresholds() {
         #expect(GoFileConfig.chunkSize(for: -1) == 512 * 1024)
