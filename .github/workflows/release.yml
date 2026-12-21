@@ -1,0 +1,249 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Test, Build & Release
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Resolve version from tag or project
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            TAG="$REF_NAME"
+            if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-([0-9A-Za-z.-]+))?$ ]]; then
+              echo "::error::Invalid release tag '$TAG'. Expected SemVer format like v1.0.9 or v1.1.0-beta.1."
+              exit 1
+            fi
+
+            MARKETING_VERSION="${BASH_REMATCH[1]}"
+            PRERELEASE_SUFFIX="${BASH_REMATCH[3]:-}"
+            VERSION="${TAG#v}"
+            IS_PRERELEASE="false"
+            if [[ -n "$PRERELEASE_SUFFIX" ]]; then
+              IS_PRERELEASE="true"
+            fi
+          else
+            MARKETING_VERSION="$(
+              xcodebuild \
+                -project GoFileDownloader.xcodeproj \
+                -scheme GoFileDownloader \
+                -configuration Release \
+                -destination 'generic/platform=macOS' \
+                -derivedDataPath build \
+                -showBuildSettings 2>/dev/null \
+                | awk -F ' = ' '/^[[:space:]]+MARKETING_VERSION = / { print $2; exit }'
+            )"
+
+            if [[ -z "$MARKETING_VERSION" ]]; then
+              echo "::error::Failed to read MARKETING_VERSION from Xcode build settings."
+              exit 1
+            fi
+
+            TAG=""
+            VERSION="$MARKETING_VERSION"
+            IS_PRERELEASE="false"
+          fi
+
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "marketing_version=$MARKETING_VERSION"
+            echo "is_prerelease=$IS_PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved version=$VERSION (MARKETING_VERSION=$MARKETING_VERSION, prerelease=$IS_PRERELEASE)"
+
+      - name: Run unit tests
+        env:
+          MARKETING_VERSION: ${{ steps.version.outputs.marketing_version }}
+        run: |
+          set -euo pipefail
+          xcodebuild test \
+            -project GoFileDownloader.xcodeproj \
+            -scheme GoFileDownloader \
+            -destination 'platform=macOS' \
+            -derivedDataPath build \
+            -enableCodeCoverage NO \
+            MARKETING_VERSION="$MARKETING_VERSION"
+
+      - name: Build Universal Release app
+        env:
+          MARKETING_VERSION: ${{ steps.version.outputs.marketing_version }}
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project GoFileDownloader.xcodeproj \
+            -scheme GoFileDownloader \
+            -configuration Release \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath build \
+            MARKETING_VERSION="$MARKETING_VERSION" \
+            build
+
+      - name: Verify app bundle
+        env:
+          EXPECTED_VERSION: ${{ steps.version.outputs.marketing_version }}
+        run: |
+          set -euo pipefail
+          APP_PATH="build/Build/Products/Release/GoFileDownloader.app"
+          BINARY_PATH="$APP_PATH/Contents/MacOS/GoFileDownloader"
+
+          if [[ ! -d "$APP_PATH" ]]; then
+            echo "::error::App bundle not found at $APP_PATH"
+            exit 1
+          fi
+
+          ARCHS="$(lipo -archs "$BINARY_PATH")"
+          echo "Architectures: $ARCHS"
+          if [[ " $ARCHS " != *" arm64 "* || " $ARCHS " != *" x86_64 "* ]]; then
+            echo "::error::Expected universal binary (arm64 x86_64), got: $ARCHS"
+            exit 1
+          fi
+
+          BUNDLE_VERSION="$(plutil -extract CFBundleShortVersionString raw "$APP_PATH/Contents/Info.plist")"
+          echo "CFBundleShortVersionString: $BUNDLE_VERSION"
+          if [[ "$BUNDLE_VERSION" != "$EXPECTED_VERSION" ]]; then
+            echo "::error::CFBundleShortVersionString '$BUNDLE_VERSION' does not match expected '$EXPECTED_VERSION'"
+            exit 1
+          fi
+
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+
+      - name: Package DMG, ZIP, and checksums
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          APP_PATH="build/Build/Products/Release/GoFileDownloader.app"
+          DIST_DIR="dist"
+          ZIP_NAME="GoFileDownloader-${VERSION}.zip"
+          DMG_NAME="GoFileDownloader-${VERSION}.dmg"
+
+          rm -rf "$DIST_DIR"
+          mkdir -p "$DIST_DIR"
+
+          # ZIP archive (preserves symlinks, metadata, and code signature)
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$DIST_DIR/$ZIP_NAME"
+
+          # Drag-to-Applications DMG
+          DMG_STAGE="$(mktemp -d "${RUNNER_TEMP:-/tmp}/gofile-dmg.XXXXXX")"
+          trap 'rm -rf "$DMG_STAGE"' EXIT
+          ditto "$APP_PATH" "$DMG_STAGE/GoFileDownloader.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+
+          for attempt in 1 2 3; do
+            if hdiutil create \
+              -volname "GoFile Downloader ${VERSION}" \
+              -srcfolder "$DMG_STAGE" \
+              -ov \
+              -format UDZO \
+              -imagekey zlib-level=9 \
+              "$DIST_DIR/$DMG_NAME"; then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "::error::hdiutil create failed after 3 attempts"
+              exit 1
+            fi
+            echo "hdiutil create failed (attempt $attempt); retrying in 5s..."
+            sleep 5
+          done
+
+          hdiutil verify "$DIST_DIR/$DMG_NAME"
+
+          (
+            cd "$DIST_DIR"
+            shasum -a 256 "$DMG_NAME" "$ZIP_NAME" > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+      - name: Upload dry-run artifacts
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: GoFileDownloader-${{ steps.version.outputs.version }}
+          path: |
+            dist/*.dmg
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          IS_PRERELEASE: ${{ steps.version.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="dist/release-notes.md"
+          ZIP_NAME="GoFileDownloader-${VERSION}.zip"
+          DMG_NAME="GoFileDownloader-${VERSION}.dmg"
+
+          {
+            echo "## Installation"
+            echo ""
+            echo "1. Download **${DMG_NAME}** (or **${ZIP_NAME}**)."
+            echo "2. Open the DMG and drag **GoFileDownloader.app** into **Applications**."
+            echo "3. This build is **ad-hoc signed** (not notarized with an Apple Developer ID). On first launch, macOS Gatekeeper may block it — either open **System Settings → Privacy & Security → Open Anyway**, or run:"
+            echo ""
+            echo '```bash'
+            echo "xattr -dr com.apple.quarantine /Applications/GoFileDownloader.app"
+            echo '```'
+            echo ""
+            echo "### Requirements & Verification"
+            echo "- macOS 14.0 (Sonoma) or later — Universal binary (\`arm64\` + \`x86_64\`)"
+            echo "- Verify downloads with \`shasum -a 256 -c SHA256SUMS.txt\`"
+            echo ""
+          } > "$NOTES_FILE"
+
+          if GENERATED_NOTES="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="$TAG" --jq '.body' 2>/dev/null)" && [[ -n "$GENERATED_NOTES" ]]; then
+            {
+              echo "$GENERATED_NOTES"
+            } >> "$NOTES_FILE"
+          fi
+
+          RELEASE_ARGS=(
+            "$TAG"
+            "dist/$DMG_NAME"
+            "dist/$ZIP_NAME"
+            "dist/SHA256SUMS.txt"
+            --verify-tag
+            --title "GoFile Downloader ${TAG}"
+            --notes-file "$NOTES_FILE"
+          )
+
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            RELEASE_ARGS+=(--prerelease)
+          fi
+
+          gh release create "${RELEASE_ARGS[@]}"
